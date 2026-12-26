@@ -1,0 +1,3 @@
+{ "name": "egg", "version": "1.0.0", "private": true,
+  "scripts": { "start": "aiot start --watch", "build": "aiot build", "release": "aiot release" },
+  "devDependencies": { "aiot-toolkit": "^2.0.0" } }

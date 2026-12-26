@@ -1,0 +1,6 @@
+node_modules/
+dist/
+build/
+sign/
+*.pem
+.temp_*/

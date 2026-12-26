@@ -1,0 +1,238 @@
+<template>
+  <div class="page">
+    <text class="title">{{ modeName }}</text>
+    <text class="desc">{{ hint }}</text>
+
+    <div class="ring {{ running || recording ? 'ring-on' : '' }}" onclick="tapCore">
+      <div class="core {{ beat ? 'core-beat' : '' }}">
+        <text class="core-text">{{ coreText }}</text>
+      </div>
+    </div>
+    <text class="clock">{{ clock }}</text>
+
+    <div class="row" if="{{ !locked }}">
+      <text class="arrow" onclick="switchMode(-1)">‹</text>
+      <text class="index">{{ mode + 1 }} / {{ total }}</text>
+      <text class="arrow" onclick="switchMode(1)">›</text>
+    </div>
+    <div class="row" if="{{ !locked }}">
+      <text class="chip" onclick="cycleSpeed">{{ speedText }}</text>
+      <text class="chip" onclick="cycleTimer">{{ timerText }}</text>
+    </div>
+    <text class="wide" if="{{ !locked && isCustom }}" onclick="toggleRecord">{{ recording ? '保存节奏' : '录制节奏' }}</text>
+    <text class="wide" if="{{ !locked && !isCustom && running }}" onclick="lock">防误触锁定</text>
+    <text class="wide" if="{{ locked }}" onlongpress="unlock">长按解锁</text>
+
+    <text class="sign">夜桜侵雪</text>
+  </div>
+</template>
+
+<script>
+import vibrator from '@system.vibrator'
+import brightness from '@system.brightness'
+import storage from '@system.storage'
+import sensor from '@system.sensor'
+import { MODES } from '../../common/patterns.js'
+
+const SPEEDS = [{ label: '慢速', k: 1.4 }, { label: '中速', k: 1 }, { label: '快速', k: 0.65 }]
+const TIMERS = [5, 10, 15]
+const pad = n => (n < 10 ? '0' + n : '' + n)
+
+export default {
+  private: {
+    mode: 0, speed: 1, timer: 1, total: MODES.length,
+    running: false, recording: false, locked: false, beat: false,
+    modeName: '', hint: '', isCustom: false,
+    coreText: '开始', speedText: '', timerText: '', clock: ''
+  },
+
+  onInit() {
+    this.step = 0
+    this.rhythm = []
+    this.taps = []
+    this.force = 0
+    this.refresh()
+    storage.get({ key: 'conf', success: data => {
+      if (!data) return
+      try {
+        const c = JSON.parse(data)
+        this.mode = c.mode < MODES.length ? c.mode : 0
+        this.speed = c.speed in SPEEDS ? c.speed : 1
+        this.timer = c.timer in TIMERS ? c.timer : 1
+        this.rhythm = c.rhythm || []
+        this.refresh()
+      } catch (e) {}
+    } })
+  },
+
+  onHide() { this.stop() },
+  onDestroy() { this.stop() },
+
+  save() {
+    storage.set({ key: 'conf', value: JSON.stringify({
+      mode: this.mode, speed: this.speed, timer: this.timer, rhythm: this.rhythm
+    }) })
+  },
+
+  refresh() {
+    const m = MODES[this.mode]
+    this.modeName = m.name
+    this.isCustom = !!m.custom
+    this.hint = this.recording ? '按节奏敲圆圈' : m.desc
+    this.coreText = this.recording ? '敲' : this.running ? '停止' : '开始'
+    this.speedText = SPEEDS[this.speed].label
+    this.timerText = TIMERS[this.timer] + '分钟'
+    if (!this.running) this.clock = pad(TIMERS[this.timer]) + ':00'
+  },
+
+  tapCore() {
+    if (this.locked) return
+    if (this.recording) {
+      if (this.taps.length < 32) this.taps.push(Date.now())
+      this.pulse('short')
+      return
+    }
+    this.running ? this.stop() : this.start()
+  },
+
+  start() {
+    const m = MODES[this.mode]
+    if (m.custom && !this.rhythm.length) {
+      this.hint = '先录制节奏'
+      return
+    }
+    this.running = true
+    this.step = 0
+    this.endAt = Date.now() + TIMERS[this.timer] * 60000
+    brightness.setKeepScreenOn({ keepScreenOn: true })
+    if (m.shake) this.watchShake()
+    this.refresh()
+    this.second()
+    this.loop()
+  },
+
+  stop() {
+    this.running = false
+    this.recording = false
+    this.locked = false
+    this.beat = false
+    clearTimeout(this.beatId)
+    clearTimeout(this.clockId)
+    clearTimeout(this.offId)
+    sensor.unsubscribeAccelerometer()
+    brightness.setKeepScreenOn({ keepScreenOn: false })
+    this.refresh()
+  },
+
+  second() {
+    const left = Math.max(0, Math.ceil((this.endAt - Date.now()) / 1000))
+    if (!left) return this.stop()
+    this.clock = pad(Math.floor(left / 60)) + ':' + pad(left % 60)
+    this.clockId = setTimeout(() => this.second(), 500)
+  },
+
+  loop() {
+    if (!this.running) return
+    const m = MODES[this.mode]
+    let type = 'short'
+    let wait
+    if (m.custom) {
+      wait = this.rhythm[this.step % this.rhythm.length]
+    } else if (m.shake) {
+      // 静止时不震，力度越大间隔越短
+      type = this.force > 2 ? 'short' : null
+      wait = type ? Math.max(120, 600 - this.force * 30) : 150
+      this.force = this.force * 0.7
+    } else {
+      const beat = m.next(this.step)
+      type = beat[0]
+      wait = beat[1]
+    }
+    this.step++
+    if (type) this.pulse(type)
+    const k = m.shake ? 1 : SPEEDS[this.speed].k
+    this.beatId = setTimeout(() => this.loop(), Math.max(100, Math.round(wait * k)))
+  },
+
+  pulse(type) {
+    vibrator.vibrate({ mode: type })
+    this.beat = true
+    clearTimeout(this.offId)
+    this.offId = setTimeout(() => { this.beat = false }, 90)
+  },
+
+  watchShake() {
+    this.force = 0
+    let last = null
+    sensor.subscribeAccelerometer({
+      interval: 'ui',
+      callback: d => {
+        if (last) {
+          const diff = Math.abs(d.x - last.x) + Math.abs(d.y - last.y) + Math.abs(d.z - last.z)
+          this.force = Math.max(this.force, diff)
+        }
+        last = { x: d.x, y: d.y, z: d.z }
+      }
+    })
+  },
+
+  switchMode(dir) {
+    this.stop()
+    this.mode = (this.mode + dir + MODES.length) % MODES.length
+    this.refresh()
+    this.save()
+  },
+
+  cycleSpeed() {
+    this.speed = (this.speed + 1) % SPEEDS.length
+    this.refresh()
+    this.save()
+  },
+
+  cycleTimer() {
+    this.timer = (this.timer + 1) % TIMERS.length
+    if (this.running) this.endAt = Date.now() + TIMERS[this.timer] * 60000
+    this.refresh()
+    this.save()
+  },
+
+  toggleRecord() {
+    if (!this.recording) {
+      this.stop()
+      this.taps = []
+      this.recording = true
+      brightness.setKeepScreenOn({ keepScreenOn: true })
+    } else {
+      const t = this.taps
+      if (t.length > 1) {
+        this.rhythm = t.slice(1).map((v, i) => Math.min(2000, v - t[i]))
+        this.rhythm.push(800) // 循环之间的停顿
+      }
+      this.stop()
+      this.save()
+    }
+    this.refresh()
+  },
+
+  lock() { this.locked = true },
+  unlock() { this.locked = false }
+}
+</script>
+
+<style>
+.page { width: 212px; height: 100%; flex-direction: column; align-items: center; background-color: #000000; }
+.title { margin-top: 48px; font-size: 32px; color: #ffffff; }
+.desc { margin-top: 2px; font-size: 18px; color: #8e8a99; }
+.ring { width: 148px; height: 148px; margin-top: 14px; border-radius: 74px; border: 2px solid #3a2c36; justify-content: center; align-items: center; }
+.ring-on { border-color: #ff8fb3; }
+.core { width: 120px; height: 120px; border-radius: 60px; background-color: #ff8fb3; justify-content: center; align-items: center; }
+.core-beat { width: 136px; height: 136px; border-radius: 68px; background-color: #ffc2d6; }
+.core-text { font-size: 28px; color: #2a0f1a; }
+.clock { margin-top: 6px; font-size: 22px; color: #ffffff; }
+.row { width: 168px; margin-top: 8px; justify-content: space-between; align-items: center; }
+.arrow { width: 52px; height: 40px; border-radius: 20px; background-color: #1c1a20; color: #ffffff; font-size: 30px; text-align: center; }
+.index { font-size: 18px; color: #8e8a99; }
+.chip { width: 80px; height: 40px; border-radius: 20px; background-color: #1c1a20; color: #ffffff; font-size: 18px; text-align: center; }
+.wide { width: 140px; height: 40px; margin-top: 8px; border-radius: 20px; border: 1px solid #ff8fb3; color: #ff8fb3; font-size: 18px; text-align: center; }
+.sign { position: absolute; bottom: 14px; left: 0px; width: 212px; text-align: center; font-size: 14px; color: #6d6875; }
+</style>
